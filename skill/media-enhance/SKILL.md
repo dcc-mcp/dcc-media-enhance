@@ -75,8 +75,12 @@ is not a visual-quality review. Mark unsupported or unperformed checks honestly.
 Enhanced outputs are derivatives and are not proof of unreadable text or hidden
 scene details. Share originals alongside enhanced deliverables when facts matter.
 
-Contract and backend details are maintained in `docs/contract.md` and
-`docs/backends.md`; the canonical request schema is `schemas/job.schema.json`.
+Contract and backend details are available in the repository's
+[contract](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/contract.md) and
+[backend guide](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/backends.md).
+These links track main; for a packaged build, use `source_commit` in
+`build-manifest.json` to find the matching source revision. The canonical request
+schema is `schemas/job.schema.json`.
 
 On the initial dot cloud validation host, official waifu2x releases 20250915 and
 20250504 failed real CPU inference. Treat neural upscale as unavailable there;

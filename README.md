@@ -27,9 +27,16 @@ PNG. Source passes and metadata remain in the retained original EXR; this first
 adapter produces a separate beauty master rather than claiming to preserve every
 channel in the derivative.
 
+The source documentation and test-guide links below track the repository main branch. For a
+packaged build, use the `source_commit` in `build-manifest.json` to find matching
+source documentation and tests.
+
 ## Build and use
 
-Rust 1.85+; see [platform guarantees and limits](docs/platforms.md). Dependencies are pinned in `Cargo.lock`.
+The following build commands require a source checkout; packaged binaries can be
+used directly as described under Native binaries and Core skill.
+
+Rust 1.85+; see [platform guarantees and limits](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/platforms.md). Dependencies are pinned in `Cargo.lock`.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo build --locked
@@ -56,8 +63,8 @@ reserve capacity or install software.
 - Exit 4: resource budget exceeded
 - Exit 5: cancelled
 
-See [the JSON schema](schemas/job.schema.json), [contract](docs/contract.md),
-[backend selection and licenses](docs/backends.md), and
+See [the JSON schema](schemas/job.schema.json), [contract](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/contract.md),
+[backend selection and licenses](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/backends.md), and
 [agent skill](skill/media-enhance/SKILL.md).
 
 ## Reliability model
@@ -102,10 +109,10 @@ provision machines, manage a cluster, or invent another queue service.
 
 ## Verification and distribution status
 
-See the [measured local validation report](docs/validation.md).
+See the [measured local validation report](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/validation.md).
 
 Run `cargo test --locked` and the actual-backend
-[smoke tests](tests/README.md). Decode success and synthetic regression tests are
+[smoke tests](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/tests/README.md). Decode success and synthetic regression tests are
 not artistic quality benchmarks. Manifests distinguish executed checks from
 `not_run`; enhanced derivatives are not evidence that previously unreadable detail
 was factual.
@@ -129,8 +136,8 @@ binaries. Download the matching tested workflow artifact, verify its archive and
 binary SHA-256, then use the executable by absolute path. No backend is bundled.
 `capabilities` gives the machine-readable CLI surface and platform limits.
 
-See [platforms and release workflow](docs/platforms.md) and
-[dcc-mcp-cli integration](docs/dcc-mcp-integration.md).
+See [platforms and release workflow](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/platforms.md) and
+[dcc-mcp-cli integration](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/dcc-mcp-integration.md).
 Windows/macOS cache reuse is deliberately disabled until full loader identity is
 verified. Real FFmpeg CI tests do not establish OIDN or neural-upscale support on
 those machines. Existing Linux render evidence remains scoped to that host.

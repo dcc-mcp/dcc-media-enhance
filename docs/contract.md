@@ -41,7 +41,8 @@ outside this tool. No original metadata is modified.
 7. fsync and publish no-clobber output; publish manifest as final commit marker.
 
 Each output has `.manifest.json`, `.job.json`, and a persistent `.lock-owner`
-sidecar. The lock file is not itself an active lock; the OS flock is authoritative.
+sidecar. The lock file alone is not an active lock: Unix uses flock, while Windows
+uses a handle that denies write/delete sharing.
 `status` checks supervisor start identity, not PID existence alone. `cancel` writes
 an idempotent owner-tagged sentinel rather than signaling an untrusted stored PID.
 No routine command deletes an existing output or foreign sidecar. Cancellations

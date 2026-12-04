@@ -33,8 +33,46 @@ source documentation and tests.
 
 ## Build and use
 
-The following build commands require a source checkout; packaged binaries can be
-used directly as described under Native binaries and Core skill.
+The standard way to install and use DCC-MCP is the official [`dccmcp` CLI](https://github.com/dcc-mcp/dcc-mcp-cli).
+The `dcc-mcp-cli` executable remains a compatibility alias; use `dccmcp` for new
+installations and scripts. This repository does not install a gateway, modify the
+global `PATH`, or register a server by itself.
+
+Linux and macOS:
+
+```sh
+curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
+cat install-cli.sh
+sh ./install-cli.sh
+```
+
+Windows PowerShell:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
+Get-Content -Raw .\install-cli.ps1
+& .\install-cli.ps1
+```
+
+Check the CLI connection, then search for this skill from an existing CLI
+installation. Follow the returned `next_step` to load the skill before calling
+its tools; do not guess a server ID or tool name.
+
+```sh
+dccmcp doctor
+dccmcp list
+dccmcp search --query "media enhancement" --dcc-type python
+```
+
+To enable this repository's skill in an authorized Python skill host, add this
+repository's `skill` folder to the process-local `DCC_MCP_SKILL_PATHS`, set
+`DCC_MEDIA_ENHANCE_BIN` to the absolute native binary path and
+`DCC_MEDIA_ENHANCE_SHA256` to its verified digest. See the
+[dcc-mcp-cli integration guide](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/dcc-mcp-integration.md)
+for the full contract.
+
+The following source-build commands are for contributors. Packaged binaries can
+be used directly as described under Native binaries and Core skill.
 
 Rust 1.85+; see [platform guarantees and limits](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/platforms.md). Dependencies are pinned in `Cargo.lock`.
 

@@ -45,8 +45,14 @@ jobs:
       - name: Install Linux CPU backend
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y ffmpeg
+      # Homebrew no longer publishes x86_64 bottles on the deprecated Intel
+      # macOS runners, so `brew install ffmpeg` compiles every dependency from
+      # source and exceeds the job timeout. Use a prebuilt static binary there.
+      - name: Install macOS CPU backend (prebuilt ffmpeg)
+        if: runner.os == 'macOS' && matrix.platform == 'macos-x86_64'
+        uses: FedericoCarboni/setup-ffmpeg@v3
       - name: Install macOS CPU backend
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.platform != 'macos-x86_64'
         run: brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
       - name: Install Windows CPU backend
         if: runner.os == 'Windows'

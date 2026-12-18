@@ -54,22 +54,29 @@ Get-Content -Raw .\install-cli.ps1
 & .\install-cli.ps1
 ```
 
-Check the CLI connection, then search for this skill from an existing CLI
-installation. Follow the returned `next_step` to load the skill before calling
-its tools; do not guess a server ID or tool name.
+Check the CLI connection. A new CLI installation does not register this skill by
+itself, so configure an authorized Python skill host first: add this repository's
+`skill` folder to the process-local `DCC_MCP_SKILL_PATHS`, set
+`DCC_MEDIA_ENHANCE_BIN` to the absolute native binary path and
+`DCC_MEDIA_ENHANCE_SHA256` to the SHA-256 digest of that executable file (not of
+the downloaded archive), then reload that host through its existing supported
+workflow only when authorized. See the
+[dcc-mcp-cli integration guide](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/dcc-mcp-integration.md)
+for the full contract.
 
 ```sh
 dccmcp doctor
 dccmcp list
-dccmcp search --query "media enhancement" --dcc-type python
 ```
 
-To enable this repository's skill in an authorized Python skill host, add this
-repository's `skill` folder to the process-local `DCC_MCP_SKILL_PATHS`, set
-`DCC_MEDIA_ENHANCE_BIN` to the absolute native binary path and
-`DCC_MEDIA_ENHANCE_SHA256` to its verified digest. See the
-[dcc-mcp-cli integration guide](https://github.com/dcc-mcp/dcc-media-enhance/blob/main/docs/dcc-mcp-integration.md)
-for the full contract.
+After the host has loaded the skill, search for it and follow the load hint in
+the response to load the skill before calling its tools. A gateway search returns
+a `next_step`; a local search returns a `load_hint` with a `load_skill` tool and
+its `skill_name` argument. Do not guess a server ID or tool name.
+
+```sh
+dccmcp search --query "media enhancement" --dcc-type python
+```
 
 The following source-build commands are for contributors. Packaged binaries can
 be used directly as described under Native binaries and Core skill.

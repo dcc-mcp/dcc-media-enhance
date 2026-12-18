@@ -22,9 +22,11 @@ arbitrary DCC-host acceptance.
 In an already authorized Python skill host, add this repository's `skill` folder
 to its process-local `DCC_MCP_SKILL_PATHS` (platform path separator applies).
 Set `DCC_MEDIA_ENHANCE_BIN` to the absolute installed platform binary and
-`DCC_MEDIA_ENHANCE_SHA256` to its verified archive-manifest digest. Restart/reload
-that host through its existing supported workflow only when authorized. The
-adapter cannot accept a caller-supplied executable, command shell or environment.
+`DCC_MEDIA_ENHANCE_SHA256` to the verified SHA-256 digest of that executable
+file (the `binary_sha256` value in the build manifest), not the archive digest.
+Restart/reload that host through its existing supported workflow only when
+authorized. The adapter cannot accept a caller-supplied executable, command shell
+or environment.
 
 From the existing dcc-mcp-cli, search for media enhancement once and follow the
 returned server-specific next step to load the skill, describe its exact tool

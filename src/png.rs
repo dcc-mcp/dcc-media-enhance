@@ -139,6 +139,16 @@ impl MetadataState {
                 self.srgb_intent = Some(intent);
             }
             b"gAMA" => {
+                if self.saw_plte || self.saw_idat {
+                    return Err(Error::new(
+                        "INVALID_PNG",
+                        "PNG gAMA chunk must appear before PLTE and IDAT chunks",
+                        2,
+                    ));
+                }
+                if self.has_gama {
+                    return Err(Error::new("INVALID_PNG", "Duplicate PNG gAMA chunk", 2));
+                }
                 if len != 4 {
                     return Err(Error::new(
                         "INVALID_PNG",
@@ -160,6 +170,16 @@ impl MetadataState {
                 self.has_gama = true;
             }
             b"cHRM" => {
+                if self.saw_plte || self.saw_idat {
+                    return Err(Error::new(
+                        "INVALID_PNG",
+                        "PNG cHRM chunk must appear before PLTE and IDAT chunks",
+                        2,
+                    ));
+                }
+                if self.has_chrm {
+                    return Err(Error::new("INVALID_PNG", "Duplicate PNG cHRM chunk", 2));
+                }
                 if len != 32 {
                     return Err(Error::new(
                         "INVALID_PNG",

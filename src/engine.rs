@@ -694,12 +694,13 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
     };
     let color_metadata_valid = if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" {
         let cm = &m["verification"]["color_metadata"];
+        let preserved_status = cm["status"] == "preserved";
         let state_ok = if p.source_png_srgb_intent.is_some() {
             let normalized_ok = cm["status"] == "normalized"
                 && cm["normalized"] == true
                 && cm["raw_backend_artifact"] == "raw-backend-result.png"
                 && cm["pixel_chunks_unchanged"] == true;
-            let preserved_ok = cm["status"] == "preserved"
+            let preserved_ok = preserved_status
                 && cm["normalized"] == false
                 && cm["raw_backend_artifact"].is_null()
                 && cm["pixel_chunks_unchanged"] == true;
@@ -710,16 +711,25 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
                 && cm["raw_backend_artifact"].is_null()
                 && cm["pixel_chunks_unchanged"].is_null()
         };
+        let out_meta = crate::png::inspect_file_color_metadata_with_cancel(
+            &p.output,
+            p.limits.max_output_mb * 1024 * 1024,
+            None,
+        )
+        .ok();
         cm.is_object()
             && state_ok
             && cm["source_srgb_intent"] == json!(p.source_png_srgb_intent)
             && cm["output_srgb_intent"] == json!(p.source_png_srgb_intent)
+            && (!preserved_status || cm["raw_backend_srgb_intent"] == json!(p.source_png_srgb_intent))
             && cm["raw_backend_sha256"]
                 .as_str()
                 .is_some_and(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
             && cm["chunk_crc_valid"] == true
-            && cm["gama_present"].is_boolean()
-            && cm["chrm_present"].is_boolean()
+            && out_meta.as_ref().is_some_and(|om| {
+                cm["gama_present"] == json!(om.has_gama)
+                    && cm["chrm_present"] == json!(om.has_chrm)
+            })
     } else {
         m["verification"]["color_metadata"].is_null()
     };
@@ -1050,6 +1060,13 @@ fn execute(
                 path: tmp.clone(),
                 armed: true,
             };
+            if process::disk_free(work)? < job.limits.min_free_disk_mb * 1024 * 1024 {
+                return Err(Error::new(
+                    "DISK_LIMIT",
+                    "Free disk reserve exhausted before PNG metadata normalization",
+                    4,
+                ));
+            }
             let norm = crate::png::normalize_file_srgb_intent_with_cancel(
                 staging,
                 &tmp,

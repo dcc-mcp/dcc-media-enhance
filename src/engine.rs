@@ -1034,7 +1034,22 @@ fn execute(
         process::check_cancel(Some(cancel))?;
         let raw_backend_sha256 = contract::hash_file_with_cancel(staging, Some(cancel))?;
         if let Some(target_intent) = p.source_png_srgb_intent {
+            struct TempCleanup {
+                path: PathBuf,
+                armed: bool,
+            }
+            impl Drop for TempCleanup {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = fs::remove_file(&self.path);
+                    }
+                }
+            }
             let tmp = work.join("result.normalized.png.tmp");
+            let mut tmp_cleanup = TempCleanup {
+                path: tmp.clone(),
+                armed: true,
+            };
             let norm = crate::png::normalize_file_srgb_intent_with_cancel(
                 staging,
                 &tmp,
@@ -1046,7 +1061,6 @@ fn execute(
             if norm.updated {
                 process::check_cancel(Some(cancel))?;
                 if process::disk_free(work)? < job.limits.min_free_disk_mb * 1024 * 1024 {
-                    let _ = fs::remove_file(&tmp);
                     return Err(Error::new(
                         "DISK_LIMIT",
                         "Free disk reserve exhausted before PNG metadata normalization",
@@ -1057,6 +1071,9 @@ fn execute(
                 fs::hard_link(staging, &raw_backup)?;
                 raw_backend_artifact = json!("raw-backend-result.png");
                 fs::rename(&tmp, staging)?;
+                tmp_cleanup.armed = false;
+            } else {
+                tmp_cleanup.armed = false;
             }
             process::check_cancel(Some(cancel))?;
             contract::regular_file(staging, max_output_bytes)?;

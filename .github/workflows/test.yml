@@ -83,6 +83,7 @@ jobs:
           python tests/test_blender_api_compat.py
           python tests/contract_smoke.py --binary "target/release/${{ matrix.binary }}"
           python tests/smoke.py --binary "target/release/${{ matrix.binary }}"
+          python tests/test_png_srgb_intent.py --binary "target/release/${{ matrix.binary }}"
           python tests/lifecycle_smoke.py --binary "target/release/${{ matrix.binary }}"
           python tests/test_skill_bridge.py --binary "target/release/${{ matrix.binary }}"
       - name: Linux adversarial regressions

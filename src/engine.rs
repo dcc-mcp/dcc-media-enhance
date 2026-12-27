@@ -559,7 +559,11 @@ pub fn plan(job: &Job, base: &Path) -> Result<Plan> {
     }
     let mut source_png_srgb_intent: Option<u8> = None;
     if backend == "ffmpeg-nlmeans" && extension(&input) == "png" {
-        let meta = crate::png::inspect_file_color_metadata(&input)?;
+        let meta = crate::png::inspect_file_color_metadata_with_cancel(
+            &input,
+            job.limits.max_input_mb * 1024 * 1024,
+            None,
+        )?;
         source_png_srgb_intent = meta.srgb_intent;
         if let Some(intent) = meta.srgb_intent {
             warnings.push(format!(
@@ -690,26 +694,34 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
     };
     let color_metadata_valid = if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" {
         let cm = &m["verification"]["color_metadata"];
-        let status_ok = if p.source_png_srgb_intent.is_some() {
-            cm["status"] == "normalized" || cm["status"] == "preserved"
+        let state_ok = if p.source_png_srgb_intent.is_some() {
+            let normalized_ok = cm["status"] == "normalized"
+                && cm["normalized"] == true
+                && cm["raw_backend_artifact"] == "raw-backend-result.png"
+                && cm["pixel_chunks_unchanged"] == true;
+            let preserved_ok = cm["status"] == "preserved"
+                && cm["normalized"] == false
+                && cm["raw_backend_artifact"].is_null()
+                && cm["pixel_chunks_unchanged"] == true;
+            normalized_ok || preserved_ok
         } else {
             cm["status"] == "unspecified"
+                && cm["normalized"] == false
+                && cm["raw_backend_artifact"].is_null()
+                && cm["pixel_chunks_unchanged"].is_null()
         };
         cm.is_object()
-            && status_ok
+            && state_ok
             && cm["source_srgb_intent"] == json!(p.source_png_srgb_intent)
             && cm["output_srgb_intent"] == json!(p.source_png_srgb_intent)
             && cm["raw_backend_sha256"]
                 .as_str()
                 .is_some_and(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
-            && cm["normalized"].is_boolean()
-            && cm["pixel_chunks_unchanged"] == true
             && cm["chunk_crc_valid"] == true
             && cm["gama_present"].is_boolean()
             && cm["chrm_present"].is_boolean()
-            && (cm["normalized"] == false || cm["raw_backend_artifact"] == "raw-backend-result.png")
     } else {
-        true
+        m["verification"]["color_metadata"].is_null()
     };
     process::cache_reuse_supported()
         && m["schema_version"] == 1
@@ -1015,19 +1027,26 @@ fn execute(
         Some(staging),
         Some(cancel),
     )?;
-    contract::regular_file(staging, job.limits.max_output_mb * 1024 * 1024)?;
+    let max_output_bytes = job.limits.max_output_mb * 1024 * 1024;
+    contract::regular_file(staging, max_output_bytes)?;
     let mut color_metadata_verification = json!(null);
     if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" && extension(staging) == "png" {
-        let raw_bytes = fs::read(staging)?;
-        let raw_backend_sha256 = contract::hash_bytes(&raw_bytes);
-        let raw_meta = crate::png::inspect_color_metadata(&raw_bytes)?;
+        process::check_cancel(Some(cancel))?;
+        let raw_backend_sha256 = contract::hash_file_with_cancel(staging, Some(cancel))?;
         if let Some(target_intent) = p.source_png_srgb_intent {
-            let (normalized_bytes, _raw_m, updated) =
-                crate::png::normalize_srgb_intent(&raw_bytes, target_intent)?;
+            let tmp = work.join("result.normalized.png.tmp");
+            let norm = crate::png::normalize_file_srgb_intent_with_cancel(
+                staging,
+                &tmp,
+                target_intent,
+                max_output_bytes,
+                Some(cancel),
+            )?;
             let mut raw_backend_artifact = json!(null);
-            if updated {
+            if norm.updated {
                 process::check_cancel(Some(cancel))?;
                 if process::disk_free(work)? < job.limits.min_free_disk_mb * 1024 * 1024 {
+                    let _ = fs::remove_file(&tmp);
                     return Err(Error::new(
                         "DISK_LIMIT",
                         "Free disk reserve exhausted before PNG metadata normalization",
@@ -1035,20 +1054,17 @@ fn execute(
                     ));
                 }
                 let raw_backup = work.join("raw-backend-result.png");
-                let mut raw_file = fs::File::create(&raw_backup)?;
-                raw_file.write_all(&raw_bytes)?;
-                raw_file.sync_all()?;
-                drop(raw_file);
+                fs::hard_link(staging, &raw_backup)?;
                 raw_backend_artifact = json!("raw-backend-result.png");
-
-                let tmp = work.join("result.normalized.png.tmp");
-                let mut tmp_file = fs::File::create(&tmp)?;
-                tmp_file.write_all(&normalized_bytes)?;
-                tmp_file.sync_all()?;
-                drop(tmp_file);
                 fs::rename(&tmp, staging)?;
             }
-            let out_meta = crate::png::inspect_file_color_metadata(staging)?;
+            process::check_cancel(Some(cancel))?;
+            contract::regular_file(staging, max_output_bytes)?;
+            let out_meta = crate::png::inspect_file_color_metadata_with_cancel(
+                staging,
+                max_output_bytes,
+                Some(cancel),
+            )?;
             if out_meta.srgb_intent != Some(target_intent) {
                 return Err(Error::new(
                     "VERIFY_COLOR_METADATA",
@@ -1057,19 +1073,24 @@ fn execute(
                 ));
             }
             color_metadata_verification = json!({
-                "status": if updated { "normalized" } else { "preserved" },
+                "status": if norm.updated { "normalized" } else { "preserved" },
                 "source_srgb_intent": target_intent,
-                "raw_backend_srgb_intent": raw_meta.srgb_intent,
+                "raw_backend_srgb_intent": norm.raw_metadata.srgb_intent,
                 "output_srgb_intent": out_meta.srgb_intent,
                 "raw_backend_sha256": raw_backend_sha256,
                 "raw_backend_artifact": raw_backend_artifact,
-                "normalized": updated,
-                "pixel_chunks_unchanged": true,
-                "chunk_crc_valid": true,
+                "normalized": norm.updated,
+                "pixel_chunks_unchanged": norm.pixel_chunks_unchanged,
+                "chunk_crc_valid": norm.chunk_crc_valid,
                 "gama_present": out_meta.has_gama,
                 "chrm_present": out_meta.has_chrm
             });
         } else {
+            let raw_meta = crate::png::inspect_file_color_metadata_with_cancel(
+                staging,
+                max_output_bytes,
+                Some(cancel),
+            )?;
             color_metadata_verification = json!({
                 "status": "unspecified",
                 "source_srgb_intent": null,
@@ -1078,7 +1099,7 @@ fn execute(
                 "raw_backend_sha256": raw_backend_sha256,
                 "raw_backend_artifact": null,
                 "normalized": false,
-                "pixel_chunks_unchanged": true,
+                "pixel_chunks_unchanged": null,
                 "chunk_crc_valid": true,
                 "gama_present": raw_meta.has_gama,
                 "chrm_present": raw_meta.has_chrm

@@ -555,9 +555,19 @@ pub fn plan(job: &Job, base: &Path) -> Result<Plan> {
             ));
         }
     }
+    let mut source_png_srgb_intent: Option<u8> = None;
+    if backend == "ffmpeg-nlmeans" && extension(&input) == "png" {
+        let meta = crate::png::inspect_file_color_metadata(&input)?;
+        source_png_srgb_intent = meta.srgb_intent;
+        if let Some(intent) = meta.srgb_intent {
+            warnings.push(format!(
+                "Source PNG declares explicit sRGB rendering intent {intent}; output metadata will be normalized without modifying decoded pixel chunks."
+            ));
+        }
+    }
     let runtime_fingerprint = process::runtime_fingerprint(&executable)?;
     let cache_key = contract::hash_bytes(&serde_json::to_vec(
-        &json!({"job":job,"resolved_input":input,"resolved_output":output,"source":source_sha256,"backend":backend,"binary":executable_sha256,"runtime":runtime_fingerprint,"models":models,"helper":contract::hash_bytes(include_bytes!("../backend/blender_denoise.py")),"engine":contract::hash_bytes(include_bytes!("engine.rs")),"runner":contract::hash_bytes(include_bytes!("process.rs")),"portable_runner":contract::hash_bytes(include_bytes!("process_portable.rs")),"platform":contract::hash_bytes(include_bytes!("platform.rs")),"windows":contract::hash_bytes(include_bytes!("windows.rs")),"contract":contract::hash_bytes(include_bytes!("contract.rs")),"cli":contract::hash_bytes(include_bytes!("main.rs")),"version":env!("CARGO_PKG_VERSION")}),
+        &json!({"job":job,"resolved_input":input,"resolved_output":output,"source":source_sha256,"source_png_srgb_intent":source_png_srgb_intent,"backend":backend,"binary":executable_sha256,"runtime":runtime_fingerprint,"models":models,"helper":contract::hash_bytes(include_bytes!("../backend/blender_denoise.py")),"engine":contract::hash_bytes(include_bytes!("engine.rs")),"png":contract::hash_bytes(include_bytes!("png.rs")),"runner":contract::hash_bytes(include_bytes!("process.rs")),"portable_runner":contract::hash_bytes(include_bytes!("process_portable.rs")),"platform":contract::hash_bytes(include_bytes!("platform.rs")),"windows":contract::hash_bytes(include_bytes!("windows.rs")),"contract":contract::hash_bytes(include_bytes!("contract.rs")),"cli":contract::hash_bytes(include_bytes!("main.rs")),"version":env!("CARGO_PKG_VERSION")}),
     )?);
     Ok(Plan {
         schema_version: 1,
@@ -979,6 +989,57 @@ fn execute(
         Some(cancel),
     )?;
     contract::regular_file(staging, job.limits.max_output_mb * 1024 * 1024)?;
+    let mut color_metadata_verification = json!(null);
+    if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" && extension(staging) == "png" {
+        let src_meta = crate::png::inspect_file_color_metadata(&p.input)?;
+        let raw_bytes = fs::read(staging)?;
+        let raw_backend_sha256 = contract::hash_bytes(&raw_bytes);
+        let raw_meta = crate::png::inspect_color_metadata(&raw_bytes)?;
+        if let Some(target_intent) = src_meta.srgb_intent {
+            let (normalized_bytes, _raw_m, updated) =
+                crate::png::normalize_srgb_intent(&raw_bytes, target_intent)?;
+            if updated {
+                let raw_backup = work.join("raw-backend-result.png");
+                fs::write(&raw_backup, &raw_bytes)?;
+                let mut f = fs::File::create(staging)?;
+                f.write_all(&normalized_bytes)?;
+                f.sync_all()?;
+            }
+            let out_meta = crate::png::inspect_file_color_metadata(staging)?;
+            if out_meta.srgb_intent != Some(target_intent) {
+                return Err(Error::new(
+                    "VERIFY_COLOR_METADATA",
+                    "Normalized PNG sRGB rendering intent does not match source",
+                    3,
+                ));
+            }
+            color_metadata_verification = json!({
+                "status": if updated { "normalized" } else { "preserved" },
+                "source_srgb_intent": target_intent,
+                "raw_backend_srgb_intent": raw_meta.srgb_intent,
+                "output_srgb_intent": out_meta.srgb_intent,
+                "raw_backend_sha256": raw_backend_sha256,
+                "normalized": updated,
+                "pixel_chunks_unchanged": true,
+                "chunk_crc_valid": true,
+                "gama_present": out_meta.has_gama,
+                "chrm_present": out_meta.has_chrm
+            });
+        } else {
+            color_metadata_verification = json!({
+                "status": "unspecified",
+                "source_srgb_intent": null,
+                "raw_backend_srgb_intent": raw_meta.srgb_intent,
+                "output_srgb_intent": raw_meta.srgb_intent,
+                "raw_backend_sha256": raw_backend_sha256,
+                "normalized": false,
+                "pixel_chunks_unchanged": true,
+                "chunk_crc_valid": true,
+                "gama_present": raw_meta.has_gama,
+                "chrm_present": raw_meta.has_chrm
+            });
+        }
+    }
     let out = media_with_cancel(staging, true, Some(cancel))?;
     if out.width != p.expected_width || out.height != p.expected_height {
         return Err(Error::new(
@@ -1094,7 +1155,7 @@ fn execute(
         json!({"schema_version":1,"success":true,"request":job,"input":p.input,"output":p.output,"source_sha256":p.source_sha256,"output_sha256":contract::hash_file_with_cancel(staging,Some(cancel))?,"source_unchanged":true,
         "backend":{"id":p.backend,"binary":p.executable,"sha256":p.executable_sha256,"model_hashes":p.model_hashes,"runtime":p.runtime_fingerprint},
         "cache_scope":"binary, linked runtime, model, helper and effective request identities; independently loaded plugins are unsupported","output_media":out,"resource_receipt":receipt,"warnings":p.warnings,
-        "verification":{"pixel_decode":true,"dimensions":true,"video":video_verification,"quality_reference":"not_run","visual_review":"not_run"},"provenance":{"kind":"enhanced_derivative","factual_detail_restoration_guaranteed":false}}),
+        "verification":{"pixel_decode":true,"dimensions":true,"video":video_verification,"color_metadata":color_metadata_verification,"quality_reference":"not_run","visual_review":"not_run"},"provenance":{"kind":"enhanced_derivative","factual_detail_restoration_guaranteed":false}}),
     )
 }
 

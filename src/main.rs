@@ -1,6 +1,7 @@
 mod contract;
 mod engine;
 mod platform;
+mod png;
 #[cfg(target_os = "linux")]
 mod process;
 #[cfg(not(target_os = "linux"))]

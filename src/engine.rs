@@ -290,6 +290,8 @@ pub struct Plan {
     pub warnings: Vec<String>,
     pub expected_width: u64,
     pub expected_height: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_png_srgb_intent: Option<u8>,
 }
 fn extension(path: &Path) -> String {
     path.extension()
@@ -555,9 +557,23 @@ pub fn plan(job: &Job, base: &Path) -> Result<Plan> {
             ));
         }
     }
+    let mut source_png_srgb_intent: Option<u8> = None;
+    if backend == "ffmpeg-nlmeans" && extension(&input) == "png" {
+        let meta = crate::png::inspect_file_color_metadata_with_cancel(
+            &input,
+            job.limits.max_input_mb * 1024 * 1024,
+            None,
+        )?;
+        source_png_srgb_intent = meta.srgb_intent;
+        if let Some(intent) = meta.srgb_intent {
+            warnings.push(format!(
+                "Source PNG declares explicit sRGB rendering intent {intent}; output metadata will be normalized without modifying decoded pixel chunks."
+            ));
+        }
+    }
     let runtime_fingerprint = process::runtime_fingerprint(&executable)?;
     let cache_key = contract::hash_bytes(&serde_json::to_vec(
-        &json!({"job":job,"resolved_input":input,"resolved_output":output,"source":source_sha256,"backend":backend,"binary":executable_sha256,"runtime":runtime_fingerprint,"models":models,"helper":contract::hash_bytes(include_bytes!("../backend/blender_denoise.py")),"engine":contract::hash_bytes(include_bytes!("engine.rs")),"runner":contract::hash_bytes(include_bytes!("process.rs")),"portable_runner":contract::hash_bytes(include_bytes!("process_portable.rs")),"platform":contract::hash_bytes(include_bytes!("platform.rs")),"windows":contract::hash_bytes(include_bytes!("windows.rs")),"contract":contract::hash_bytes(include_bytes!("contract.rs")),"cli":contract::hash_bytes(include_bytes!("main.rs")),"version":env!("CARGO_PKG_VERSION")}),
+        &json!({"job":job,"resolved_input":input,"resolved_output":output,"source":source_sha256,"source_png_srgb_intent":source_png_srgb_intent,"backend":backend,"binary":executable_sha256,"runtime":runtime_fingerprint,"models":models,"helper":contract::hash_bytes(include_bytes!("../backend/blender_denoise.py")),"engine":contract::hash_bytes(include_bytes!("engine.rs")),"png":contract::hash_bytes(include_bytes!("png.rs")),"runner":contract::hash_bytes(include_bytes!("process.rs")),"portable_runner":contract::hash_bytes(include_bytes!("process_portable.rs")),"platform":contract::hash_bytes(include_bytes!("platform.rs")),"windows":contract::hash_bytes(include_bytes!("windows.rs")),"contract":contract::hash_bytes(include_bytes!("contract.rs")),"cli":contract::hash_bytes(include_bytes!("main.rs")),"version":env!("CARGO_PKG_VERSION")}),
     )?);
     Ok(Plan {
         schema_version: 1,
@@ -576,6 +592,7 @@ pub fn plan(job: &Job, base: &Path) -> Result<Plan> {
         warnings,
         expected_width: ew,
         expected_height: eh,
+        source_png_srgb_intent,
     })
 }
 
@@ -675,6 +692,47 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
     } else {
         video.is_null() && out.frames == Some(1)
     };
+    let color_metadata_valid = if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" {
+        let cm = &m["verification"]["color_metadata"];
+        let preserved_status = cm["status"] == "preserved";
+        let state_ok = if p.source_png_srgb_intent.is_some() {
+            let normalized_ok = cm["status"] == "normalized"
+                && cm["normalized"] == true
+                && cm["raw_backend_artifact"] == "raw-backend-result.png"
+                && cm["pixel_chunks_unchanged"] == true;
+            let preserved_ok = preserved_status
+                && cm["normalized"] == false
+                && cm["raw_backend_artifact"].is_null()
+                && cm["pixel_chunks_unchanged"] == true;
+            normalized_ok || preserved_ok
+        } else {
+            cm["status"] == "unspecified"
+                && cm["normalized"] == false
+                && cm["raw_backend_artifact"].is_null()
+                && cm["pixel_chunks_unchanged"].is_null()
+        };
+        let out_meta = crate::png::inspect_file_color_metadata_with_cancel(
+            &p.output,
+            p.limits.max_output_mb * 1024 * 1024,
+            None,
+        )
+        .ok();
+        cm.is_object()
+            && state_ok
+            && cm["source_srgb_intent"] == json!(p.source_png_srgb_intent)
+            && cm["output_srgb_intent"] == json!(p.source_png_srgb_intent)
+            && (!preserved_status || cm["raw_backend_srgb_intent"] == json!(p.source_png_srgb_intent))
+            && cm["raw_backend_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            && cm["chunk_crc_valid"] == true
+            && out_meta.as_ref().is_some_and(|om| {
+                cm["gama_present"] == json!(om.has_gama)
+                    && cm["chrm_present"] == json!(om.has_chrm)
+            })
+    } else {
+        m["verification"]["color_metadata"].is_null()
+    };
     process::cache_reuse_supported()
         && m["schema_version"] == 1
         && m["success"] == true
@@ -709,6 +767,7 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
         && m["verification"]["quality_reference"] == "not_run"
         && m["verification"]["visual_review"] == "not_run"
         && video_valid
+        && color_metadata_valid
         && m["provenance"]["kind"] == "enhanced_derivative"
         && m["provenance"]["factual_detail_restoration_guaranteed"] == false
 }
@@ -978,7 +1037,109 @@ fn execute(
         Some(staging),
         Some(cancel),
     )?;
-    contract::regular_file(staging, job.limits.max_output_mb * 1024 * 1024)?;
+    let max_output_bytes = job.limits.max_output_mb * 1024 * 1024;
+    contract::regular_file(staging, max_output_bytes)?;
+    let mut color_metadata_verification = json!(null);
+    if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" && extension(staging) == "png" {
+        process::check_cancel(Some(cancel))?;
+        let raw_backend_sha256 = contract::hash_file_with_cancel(staging, Some(cancel))?;
+        if let Some(target_intent) = p.source_png_srgb_intent {
+            struct TempCleanup {
+                path: PathBuf,
+                armed: bool,
+            }
+            impl Drop for TempCleanup {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = fs::remove_file(&self.path);
+                    }
+                }
+            }
+            let tmp = work.join("result.normalized.png.tmp");
+            let mut tmp_cleanup = TempCleanup {
+                path: tmp.clone(),
+                armed: true,
+            };
+            if process::disk_free(work)? < job.limits.min_free_disk_mb * 1024 * 1024 {
+                return Err(Error::new(
+                    "DISK_LIMIT",
+                    "Free disk reserve exhausted before PNG metadata normalization",
+                    4,
+                ));
+            }
+            let norm = crate::png::normalize_file_srgb_intent_with_cancel(
+                staging,
+                &tmp,
+                target_intent,
+                max_output_bytes,
+                Some(cancel),
+            )?;
+            let mut raw_backend_artifact = json!(null);
+            if norm.updated {
+                process::check_cancel(Some(cancel))?;
+                if process::disk_free(work)? < job.limits.min_free_disk_mb * 1024 * 1024 {
+                    return Err(Error::new(
+                        "DISK_LIMIT",
+                        "Free disk reserve exhausted before PNG metadata normalization",
+                        4,
+                    ));
+                }
+                let raw_backup = work.join("raw-backend-result.png");
+                fs::hard_link(staging, &raw_backup)?;
+                raw_backend_artifact = json!("raw-backend-result.png");
+                fs::rename(&tmp, staging)?;
+                tmp_cleanup.armed = false;
+            } else {
+                tmp_cleanup.armed = false;
+            }
+            process::check_cancel(Some(cancel))?;
+            contract::regular_file(staging, max_output_bytes)?;
+            let out_meta = crate::png::inspect_file_color_metadata_with_cancel(
+                staging,
+                max_output_bytes,
+                Some(cancel),
+            )?;
+            if out_meta.srgb_intent != Some(target_intent) {
+                return Err(Error::new(
+                    "VERIFY_COLOR_METADATA",
+                    "Normalized PNG sRGB rendering intent does not match source",
+                    3,
+                ));
+            }
+            color_metadata_verification = json!({
+                "status": if norm.updated { "normalized" } else { "preserved" },
+                "source_srgb_intent": target_intent,
+                "raw_backend_srgb_intent": norm.raw_metadata.srgb_intent,
+                "output_srgb_intent": out_meta.srgb_intent,
+                "raw_backend_sha256": raw_backend_sha256,
+                "raw_backend_artifact": raw_backend_artifact,
+                "normalized": norm.updated,
+                "pixel_chunks_unchanged": norm.pixel_chunks_unchanged,
+                "chunk_crc_valid": norm.chunk_crc_valid,
+                "gama_present": out_meta.has_gama,
+                "chrm_present": out_meta.has_chrm
+            });
+        } else {
+            let raw_meta = crate::png::inspect_file_color_metadata_with_cancel(
+                staging,
+                max_output_bytes,
+                Some(cancel),
+            )?;
+            color_metadata_verification = json!({
+                "status": "unspecified",
+                "source_srgb_intent": null,
+                "raw_backend_srgb_intent": raw_meta.srgb_intent,
+                "output_srgb_intent": raw_meta.srgb_intent,
+                "raw_backend_sha256": raw_backend_sha256,
+                "raw_backend_artifact": null,
+                "normalized": false,
+                "pixel_chunks_unchanged": null,
+                "chunk_crc_valid": true,
+                "gama_present": raw_meta.has_gama,
+                "chrm_present": raw_meta.has_chrm
+            });
+        }
+    }
     let out = media_with_cancel(staging, true, Some(cancel))?;
     if out.width != p.expected_width || out.height != p.expected_height {
         return Err(Error::new(
@@ -1094,7 +1255,7 @@ fn execute(
         json!({"schema_version":1,"success":true,"request":job,"input":p.input,"output":p.output,"source_sha256":p.source_sha256,"output_sha256":contract::hash_file_with_cancel(staging,Some(cancel))?,"source_unchanged":true,
         "backend":{"id":p.backend,"binary":p.executable,"sha256":p.executable_sha256,"model_hashes":p.model_hashes,"runtime":p.runtime_fingerprint},
         "cache_scope":"binary, linked runtime, model, helper and effective request identities; independently loaded plugins are unsupported","output_media":out,"resource_receipt":receipt,"warnings":p.warnings,
-        "verification":{"pixel_decode":true,"dimensions":true,"video":video_verification,"quality_reference":"not_run","visual_review":"not_run"},"provenance":{"kind":"enhanced_derivative","factual_detail_restoration_guaranteed":false}}),
+        "verification":{"pixel_decode":true,"dimensions":true,"video":video_verification,"color_metadata":color_metadata_verification,"quality_reference":"not_run","visual_review":"not_run"},"provenance":{"kind":"enhanced_derivative","factual_detail_restoration_guaranteed":false}}),
     )
 }
 

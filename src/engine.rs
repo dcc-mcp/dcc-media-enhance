@@ -290,6 +290,8 @@ pub struct Plan {
     pub warnings: Vec<String>,
     pub expected_width: u64,
     pub expected_height: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_png_srgb_intent: Option<u8>,
 }
 fn extension(path: &Path) -> String {
     path.extension()
@@ -586,6 +588,7 @@ pub fn plan(job: &Job, base: &Path) -> Result<Plan> {
         warnings,
         expected_width: ew,
         expected_height: eh,
+        source_png_srgb_intent,
     })
 }
 
@@ -685,6 +688,29 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
     } else {
         video.is_null() && out.frames == Some(1)
     };
+    let color_metadata_valid = if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" {
+        let cm = &m["verification"]["color_metadata"];
+        let status_ok = if p.source_png_srgb_intent.is_some() {
+            cm["status"] == "normalized" || cm["status"] == "preserved"
+        } else {
+            cm["status"] == "unspecified"
+        };
+        cm.is_object()
+            && status_ok
+            && cm["source_srgb_intent"] == json!(p.source_png_srgb_intent)
+            && cm["output_srgb_intent"] == json!(p.source_png_srgb_intent)
+            && cm["raw_backend_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            && cm["normalized"].is_boolean()
+            && cm["pixel_chunks_unchanged"] == true
+            && cm["chunk_crc_valid"] == true
+            && cm["gama_present"].is_boolean()
+            && cm["chrm_present"].is_boolean()
+            && (cm["normalized"] == false || cm["raw_backend_artifact"] == "raw-backend-result.png")
+    } else {
+        true
+    };
     process::cache_reuse_supported()
         && m["schema_version"] == 1
         && m["success"] == true
@@ -719,6 +745,7 @@ fn complete_cached_manifest(m: &Value, p: &Plan, job: &Job) -> bool {
         && m["verification"]["quality_reference"] == "not_run"
         && m["verification"]["visual_review"] == "not_run"
         && video_valid
+        && color_metadata_valid
         && m["provenance"]["kind"] == "enhanced_derivative"
         && m["provenance"]["factual_detail_restoration_guaranteed"] == false
 }
@@ -991,19 +1018,35 @@ fn execute(
     contract::regular_file(staging, job.limits.max_output_mb * 1024 * 1024)?;
     let mut color_metadata_verification = json!(null);
     if p.backend == "ffmpeg-nlmeans" && extension(&p.input) == "png" && extension(staging) == "png" {
-        let src_meta = crate::png::inspect_file_color_metadata(&p.input)?;
         let raw_bytes = fs::read(staging)?;
         let raw_backend_sha256 = contract::hash_bytes(&raw_bytes);
         let raw_meta = crate::png::inspect_color_metadata(&raw_bytes)?;
-        if let Some(target_intent) = src_meta.srgb_intent {
+        if let Some(target_intent) = p.source_png_srgb_intent {
             let (normalized_bytes, _raw_m, updated) =
                 crate::png::normalize_srgb_intent(&raw_bytes, target_intent)?;
+            let mut raw_backend_artifact = json!(null);
             if updated {
+                process::check_cancel(Some(cancel))?;
+                if process::disk_free(work)? < job.limits.min_free_disk_mb * 1024 * 1024 {
+                    return Err(Error::new(
+                        "DISK_LIMIT",
+                        "Free disk reserve exhausted before PNG metadata normalization",
+                        4,
+                    ));
+                }
                 let raw_backup = work.join("raw-backend-result.png");
-                fs::write(&raw_backup, &raw_bytes)?;
-                let mut f = fs::File::create(staging)?;
-                f.write_all(&normalized_bytes)?;
-                f.sync_all()?;
+                let mut raw_file = fs::File::create(&raw_backup)?;
+                raw_file.write_all(&raw_bytes)?;
+                raw_file.sync_all()?;
+                drop(raw_file);
+                raw_backend_artifact = json!("raw-backend-result.png");
+
+                let tmp = work.join("result.normalized.png.tmp");
+                let mut tmp_file = fs::File::create(&tmp)?;
+                tmp_file.write_all(&normalized_bytes)?;
+                tmp_file.sync_all()?;
+                drop(tmp_file);
+                fs::rename(&tmp, staging)?;
             }
             let out_meta = crate::png::inspect_file_color_metadata(staging)?;
             if out_meta.srgb_intent != Some(target_intent) {
@@ -1019,6 +1062,7 @@ fn execute(
                 "raw_backend_srgb_intent": raw_meta.srgb_intent,
                 "output_srgb_intent": out_meta.srgb_intent,
                 "raw_backend_sha256": raw_backend_sha256,
+                "raw_backend_artifact": raw_backend_artifact,
                 "normalized": updated,
                 "pixel_chunks_unchanged": true,
                 "chunk_crc_valid": true,
@@ -1032,6 +1076,7 @@ fn execute(
                 "raw_backend_srgb_intent": raw_meta.srgb_intent,
                 "output_srgb_intent": raw_meta.srgb_intent,
                 "raw_backend_sha256": raw_backend_sha256,
+                "raw_backend_artifact": null,
                 "normalized": false,
                 "pixel_chunks_unchanged": true,
                 "chunk_crc_valid": true,

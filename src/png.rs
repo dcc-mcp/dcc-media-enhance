@@ -2,6 +2,8 @@ use crate::contract::{Error, Result};
 use std::{fs, path::Path};
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const SRGB_GAMA: u32 = 45455;
+const SRGB_CHRM: [u32; 8] = [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PngColorMetadata {
@@ -99,6 +101,12 @@ pub fn parse_chunks(bytes: &[u8]) -> Result<Vec<RawChunk>> {
                 ));
             }
             saw_ihdr = true;
+        } else if &chunk_type == b"IHDR" {
+            return Err(Error::new(
+                "INVALID_PNG",
+                "Duplicate PNG IHDR chunk",
+                2,
+            ));
         }
         if &chunk_type == b"IEND" {
             if !data.is_empty() {
@@ -161,10 +169,22 @@ pub fn inspect_color_metadata(bytes: &[u8]) -> Result<PngColorMetadata> {
     let mut has_chrm = false;
     let mut has_iccp = false;
     let mut has_cicp = false;
+    let mut has_trns = false;
+    let mut saw_plte = false;
+    let mut saw_idat = false;
 
     for c in &chunks {
         match &c.chunk_type {
+            b"PLTE" => saw_plte = true,
+            b"IDAT" => saw_idat = true,
             b"sRGB" => {
+                if saw_plte || saw_idat {
+                    return Err(Error::new(
+                        "INVALID_PNG",
+                        "PNG sRGB chunk must appear before PLTE and IDAT chunks",
+                        2,
+                    ));
+                }
                 srgb_count += 1;
                 if c.data.len() != 1 {
                     return Err(Error::new(
@@ -190,10 +210,56 @@ pub fn inspect_color_metadata(bytes: &[u8]) -> Result<PngColorMetadata> {
                 }
                 srgb_intent = Some(intent);
             }
-            b"gAMA" => has_gama = true,
-            b"cHRM" => has_chrm = true,
+            b"gAMA" => {
+                if c.data.len() != 4 {
+                    return Err(Error::new(
+                        "INVALID_PNG",
+                        "PNG gAMA chunk must be exactly 4 bytes",
+                        2,
+                    ));
+                }
+                let gama = u32::from_be_bytes([c.data[0], c.data[1], c.data[2], c.data[3]]);
+                if gama != SRGB_GAMA {
+                    return Err(Error::new(
+                        "UNSUPPORTED_COLOR",
+                        format!(
+                            "PNG gAMA value {gama} conflicts with standard sRGB gamma {SRGB_GAMA}"
+                        ),
+                        2,
+                    ));
+                }
+                has_gama = true;
+            }
+            b"cHRM" => {
+                if c.data.len() != 32 {
+                    return Err(Error::new(
+                        "INVALID_PNG",
+                        "PNG cHRM chunk must be exactly 32 bytes",
+                        2,
+                    ));
+                }
+                let mut chrm = [0u32; 8];
+                for (i, slot) in chrm.iter_mut().enumerate() {
+                    let o = i * 4;
+                    *slot = u32::from_be_bytes([
+                        c.data[o],
+                        c.data[o + 1],
+                        c.data[o + 2],
+                        c.data[o + 3],
+                    ]);
+                }
+                if chrm != SRGB_CHRM {
+                    return Err(Error::new(
+                        "UNSUPPORTED_COLOR",
+                        "PNG cHRM chromaticities conflict with standard sRGB",
+                        2,
+                    ));
+                }
+                has_chrm = true;
+            }
             b"iCCP" => has_iccp = true,
             b"cICP" => has_cicp = true,
+            b"tRNS" => has_trns = true,
             _ => {}
         }
     }
@@ -206,10 +272,10 @@ pub fn inspect_color_metadata(bytes: &[u8]) -> Result<PngColorMetadata> {
         ));
     }
 
-    if color_type == 4 || color_type == 6 {
+    if color_type == 4 || color_type == 6 || has_trns {
         return Err(Error::new(
             "UNSUPPORTED_ALPHA",
-            "PNG with alpha channel is not supported on the opaque SDR sRGB path",
+            "PNG with alpha channel or tRNS transparency is not supported on the opaque SDR sRGB path",
             2,
         ));
     }
@@ -375,5 +441,95 @@ mod tests {
             parse_chunks(&raw),
             Err(e) if e.code == "INVALID_PNG"
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_ihdr_and_misplaced_srgb() {
+        let ihdr = vec![0u8; 13];
+        let dup_ihdr = synthetic_png(None, &[(b"IHDR", &ihdr)]);
+        assert!(matches!(
+            parse_chunks(&dup_ihdr),
+            Err(e) if e.code == "INVALID_PNG"
+        ));
+
+        let srgb_after_plte = synthetic_png(None, &[(b"PLTE", &[0, 0, 0]), (b"sRGB", &[0])]);
+        assert!(matches!(
+            inspect_color_metadata(&srgb_after_plte),
+            Err(e) if e.code == "INVALID_PNG"
+        ));
+
+        let srgb_after_idat = synthetic_png(
+            None,
+            &[(b"IDAT", b"early"), (b"sRGB", &[0])],
+        );
+        assert!(matches!(
+            inspect_color_metadata(&srgb_after_idat),
+            Err(e) if e.code == "INVALID_PNG"
+        ));
+    }
+
+    #[test]
+    fn validates_gama_chrm_and_rejects_trns() {
+        let bad_gama_len = synthetic_png(Some(0), &[(b"gAMA", &[0, 1])]);
+        assert!(matches!(
+            inspect_color_metadata(&bad_gama_len),
+            Err(e) if e.code == "INVALID_PNG"
+        ));
+
+        let bad_gama_val = synthetic_png(Some(0), &[(b"gAMA", &100000u32.to_be_bytes())]);
+        assert!(matches!(
+            inspect_color_metadata(&bad_gama_val),
+            Err(e) if e.code == "UNSUPPORTED_COLOR"
+        ));
+
+        let bad_chrm_len = synthetic_png(Some(0), &[(b"cHRM", &[0u8; 16])]);
+        assert!(matches!(
+            inspect_color_metadata(&bad_chrm_len),
+            Err(e) if e.code == "INVALID_PNG"
+        ));
+
+        let mut bad_chrm = Vec::new();
+        for v in SRGB_CHRM {
+            bad_chrm.extend_from_slice(&(v + 1).to_be_bytes());
+        }
+        let bad_chrm_val = synthetic_png(Some(0), &[(b"cHRM", &bad_chrm)]);
+        assert!(matches!(
+            inspect_color_metadata(&bad_chrm_val),
+            Err(e) if e.code == "UNSUPPORTED_COLOR"
+        ));
+
+        let mut good_chrm = Vec::new();
+        for v in SRGB_CHRM {
+            good_chrm.extend_from_slice(&v.to_be_bytes());
+        }
+        let good = synthetic_png(
+            Some(0),
+            &[(b"gAMA", &SRGB_GAMA.to_be_bytes()), (b"cHRM", &good_chrm)],
+        );
+        let meta = inspect_color_metadata(&good).unwrap();
+        assert!(meta.has_gama && meta.has_chrm);
+
+        let with_trns = synthetic_png(Some(0), &[(b"tRNS", &[0, 0, 0, 0, 0, 0])]);
+        assert!(matches!(
+            inspect_color_metadata(&with_trns),
+            Err(e) if e.code == "UNSUPPORTED_ALPHA"
+        ));
+    }
+
+    #[test]
+    fn inserts_missing_srgb_and_skips_matching_intent() {
+        let missing = synthetic_png(None, &[]);
+        let (inserted, meta, updated) = normalize_srgb_intent(&missing, 2).unwrap();
+        assert!(updated);
+        assert_eq!(meta.srgb_intent, None);
+        let chunks = parse_chunks(&inserted).unwrap();
+        assert_eq!(&chunks[0].chunk_type, b"IHDR");
+        assert_eq!(&chunks[1].chunk_type, b"sRGB");
+        assert_eq!(chunks[1].data, vec![2]);
+
+        let (noop, meta2, updated2) = normalize_srgb_intent(&inserted, 2).unwrap();
+        assert!(!updated2);
+        assert_eq!(meta2.srgb_intent, Some(2));
+        assert_eq!(noop, inserted);
     }
 }
